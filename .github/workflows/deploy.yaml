@@ -23,6 +23,11 @@ on:
         description: "Comma-separated suffixes for additional branch copies (e.g., 'qa,hosting')"
         required: false
         type: string
+      reset_dataset:
+        description: "Re-import the dataset into a PR or tag copy that already exists (by default its data is kept). A '/deploy fresh' comment does the same."
+        required: false
+        type: boolean
+        default: false
     secrets:
       SSH_PRIVATE_KEY:
         required: true
@@ -138,7 +143,11 @@ jobs:
             # Extract MySQL root password (once)
             PASSWORD=$(grep 'mysql_root_pass=' /root/.hcloud_password | sed 's/.*="//;s/"$//')
 
-            # Create a unique temporary MySQL config file if import is needed (to avoid race conditions)
+            # Re-import requested: by the caller's input, or by a '/deploy fresh' PR comment.
+            # GitHub evaluates this to a plain true/false, so no comment text reaches the script.
+            reset_dataset="${{ inputs.reset_dataset || contains(github.event.comment.body, '/deploy fresh') }}"
+
+            # Create a unique temporary MySQL config file if import is possible (to avoid race conditions)
             if [ $do_import -eq 1 ]; then
               cnf_file=$(mktemp /tmp/my.cnf.XXXXXX)
               echo "[client]" > "$cnf_file"
@@ -146,6 +155,10 @@ jobs:
               echo "password=$PASSWORD" >> "$cnf_file"
               chmod 600 "$cnf_file"
             fi
+
+            db_exists() {
+              [ "$(mysql --defaults-file="$cnf_file" -h localhost -P 3306 -N -B -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$1'")" = "1" ]
+            }
 
             # Create a unique temporary directory for the build
             build_dir=$(mktemp -d /tmp/build_${project}_${branch//[^a-zA-Z0-9]/_}.XXXXXX)
@@ -243,11 +256,18 @@ jobs:
               cp /root/status.php .
               chown -R pkp:www-data status.php
 
-              # Tag redeploy: preserve existing copy's DB and files; only first-time
-              # deploys of a tag (no live dir yet) get a fresh dataset import.
+              # PR and tag redeploys keep the existing copy's DB and files. The dataset is imported
+              # on the first deploy (no live dir or no DB yet), or when a reset was requested.
               copy_do_import=$do_import
-              if [ -n "$tag" ] && [ -d "$dir" ]; then
-                copy_do_import=0
+              if [ $do_import -eq 1 ]; then
+                if [ "$reset_dataset" = "true" ]; then
+                  echo "Dataset reset requested: importing dataset into $db_name"
+                elif [ -d "$dir" ] && db_exists "$db_name"; then
+                  echo "Keeping existing data of $db_name (comment '/deploy fresh' to re-import the dataset)"
+                  copy_do_import=0
+                else
+                  echo "First deploy of $variant/$branch: importing dataset into $db_name"
+                fi
               fi
 
               if [ $copy_do_import -eq 1 ]; then
@@ -311,7 +331,7 @@ jobs:
                 # Clean up dataset temp dir
                 rm -rf "$dataset_tmp"
               else
-                # For branches, preserve files/public if they exist in the live copy
+                # For branches and PR/tag redeploys, preserve files/public if they exist in the live copy
                 # (otherwise keep the empty ones created above)
                 for persistent in files public; do
                   if [ -d "$dir/$persistent" ]; then
