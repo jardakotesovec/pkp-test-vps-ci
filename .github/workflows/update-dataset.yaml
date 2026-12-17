@@ -41,6 +41,21 @@ jobs:
           username: ${{ secrets.SSH_USERNAME }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
+            # Abort on the first failing command, so a failed clone never leaves behind an emptied database
+            set -eo pipefail
+
+            # GitHub occasionally rejects anonymous fetches (HTTP 401 -> "could not read Username"),
+            # so network steps get a few attempts. Note: set -e is not active inside the retried command.
+            retry() {
+              local attempt
+              for attempt in 1 2 3; do
+                "$@" && return 0
+                echo "Attempt $attempt failed: $*" >&2
+                [ $attempt -lt 3 ] && sleep $((attempt * 15))
+              done
+              return 1
+            }
+
             project="${{ inputs.project }}"
             tag="${{ inputs.tag }}"
             branch_input="${{ inputs.branch }}"
@@ -82,16 +97,26 @@ jobs:
             trap 'rm -f "$cnf_file"; rm -rf "$tmp_dir"' EXIT
 
             # Clone the dataset repository sparsely
-            git clone \
-              --depth 1 \
-              --filter=blob:none \
-              --sparse \
-              https://github.com/pkp/datasets.git "$tmp_dir"
+            clone_dataset() {
+              rm -rf "$tmp_dir" &&
+              git clone \
+                --depth 1 \
+                --filter=blob:none \
+                --sparse \
+                https://github.com/pkp/datasets.git "$tmp_dir" &&
+              git -C "$tmp_dir" sparse-checkout set $project/$dataset_branch/mysql
+            }
+            retry clone_dataset
 
             cd "$tmp_dir"
-            git sparse-checkout set $project/$dataset_branch/mysql
 
             dataset_path="$tmp_dir/$project/$dataset_branch/mysql"
+
+            # Check the dataset before dropping anything
+            if [ ! -f "$dataset_path/database.sql" ] || [ ! -d "$dataset_path/files" ] || [ ! -d "$dataset_path/public" ]; then
+              echo "Dataset $project/$dataset_branch is incomplete, no database was touched" >&2
+              exit 1
+            fi
 
             # Loop over each suffix to update the corresponding copy
             for suffix in "${suffixes[@]}"; do
@@ -106,6 +131,11 @@ jobs:
               db_name="${project}_${db_variant}"
               base="/var/www/${{ secrets.SSH_HOST }}.sslip.io/$variant"
               app_dir="$base/$target"
+
+              if [ ! -d "$app_dir" ]; then
+                echo "Copy $app_dir is not deployed, not touching $db_name" >&2
+                exit 1
+              fi
 
               # Drop and recreate the database using the config file
               mysql --defaults-file="$cnf_file" -h localhost -P 3306 -e "DROP DATABASE IF EXISTS $db_name; CREATE DATABASE $db_name CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"

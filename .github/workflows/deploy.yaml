@@ -74,6 +74,21 @@ jobs:
             export NVM_DIR="$HOME/.nvm"
             [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
 
+            # Abort on the first failing command, so a broken build never replaces a live copy
+            set -eo pipefail
+
+            # GitHub occasionally rejects anonymous fetches (HTTP 401 -> "could not read Username"),
+            # so network steps get a few attempts. Note: set -e is not active inside the retried command.
+            retry() {
+              local attempt
+              for attempt in 1 2 3; do
+                "$@" && return 0
+                echo "Attempt $attempt failed: $*" >&2
+                [ $attempt -lt 3 ] && sleep $((attempt * 15))
+              done
+              return 1
+            }
+
             project="${{ inputs.project }}"
             tag="${{ inputs.tag }}"
             pr_number="${{ inputs.pr_number }}"
@@ -136,17 +151,22 @@ jobs:
             build_dir=$(mktemp -d /tmp/build_${project}_${branch//[^a-zA-Z0-9]/_}.XXXXXX)
 
             # Set up trap to clean up temporary files and directory on exit
-            trap 'rm -f "${cnf_file:-}"; rm -rf "$build_dir"' EXIT
+            trap 'rm -f "${cnf_file:-}"; rm -rf "$build_dir" "${dataset_tmp:-}"' EXIT
 
-            git clone \
-              --depth 5 \
-              --single-branch \
-              --branch "$clone_branch" \
-              --filter=blob:none \
-              https://github.com/$clone_owner/$project.git "$build_dir"
+            # Full (not blobless) clone: a blobless checkout lazily fetches blobs in extra requests,
+            # each of which can fail on its own
+            clone_app() {
+              rm -rf "$build_dir" &&
+              git clone \
+                --depth 5 \
+                --single-branch \
+                --branch "$clone_branch" \
+                https://github.com/$clone_owner/$project.git "$build_dir" &&
+              git -C "$build_dir" submodule update --init --recursive --depth 5
+            }
+            retry clone_app
             cd "$build_dir"
 
-            git submodule update --init --recursive --depth 5
             # Explicitely checkout the main branches, as devs don't update submodules often enough on the main
             if [ "$input_branch" = "main" ]; then
               git -C ./lib/pkp checkout main
@@ -236,19 +256,32 @@ jobs:
 
                 echo "Cloning datasets repo for branch: $dataset_branch"
 
-                git clone \
-                  --depth 1 \
-                  --filter=blob:none \
-                  --sparse \
-                  https://github.com/pkp/datasets.git "$dataset_tmp"
+                clone_dataset() {
+                  rm -rf "$dataset_tmp" &&
+                  git clone \
+                    --depth 1 \
+                    --filter=blob:none \
+                    --sparse \
+                    https://github.com/pkp/datasets.git "$dataset_tmp" &&
+                  git -C "$dataset_tmp" sparse-checkout set $project/$dataset_branch/mysql
+                }
+                retry clone_dataset
 
                 cd "$dataset_tmp"
-                git sparse-checkout set $project/$dataset_branch/mysql
-
                 echo "Contents after sparse-checkout:"
                 ls -R $project/$dataset_branch/mysql
 
                 cd "$tmp_dir"
+
+                sql_file="$dataset_tmp/$project/$dataset_branch/mysql/database.sql"
+                files_dir="$dataset_tmp/$project/$dataset_branch/mysql/files"
+                public_dir="$dataset_tmp/$project/$dataset_branch/mysql/public"
+
+                # Check the dataset before dropping anything
+                if [ ! -f "$sql_file" ] || [ ! -d "$files_dir" ] || [ ! -d "$public_dir" ]; then
+                  echo "Dataset $project/$dataset_branch is incomplete, not touching $db_name" >&2
+                  exit 1
+                fi
 
                 # Drop DB if exists, create fresh using the config file
                 echo "Creating database $db_name"
@@ -256,15 +289,11 @@ jobs:
                 echo "Database created."
 
                 # Load SQL using the config file
-                sql_file="$dataset_tmp/$project/$dataset_branch/mysql/database.sql"
                 echo "Loading SQL from $sql_file"
                 mysql --defaults-file="$cnf_file" -h localhost -P 3306 "$db_name" < "$sql_file"
 
                 # Reset and copy fresh files/public from dataset
                 rm -rf files public
-
-                files_dir="$dataset_tmp/$project/$dataset_branch/mysql/files"
-                public_dir="$dataset_tmp/$project/$dataset_branch/mysql/public"
 
                 echo "Copying files from $files_dir to $tmp_dir/files"
                 cp -r "$files_dir" files
@@ -282,22 +311,37 @@ jobs:
                 # Clean up dataset temp dir
                 rm -rf "$dataset_tmp"
               else
-                # For branches, preserve files/public if dir exists
-                if [ -d "$dir" ]; then
-                  rm -rf files
-                  mv "$dir/files" files
-                  rm -rf public
-                  mv "$dir/public" public
+                # For branches, preserve files/public if they exist in the live copy
+                # (otherwise keep the empty ones created above)
+                for persistent in files public; do
+                  if [ -d "$dir/$persistent" ]; then
+                    rm -rf "$persistent"
+                    mv "$dir/$persistent" "$persistent"
+                  fi
+                done
+              fi
+
+              # Set the app key (3.5+ config templates have an `app_key` entry). Written directly instead of
+              # via tools/appKey.php, which needs a bootable app with a populated DB and exits 0 on failure.
+              # The live copy's key is reused, so data encrypted with it stays readable after a redeploy.
+              if grep -q '^app_key' config.inc.php; then
+                app_key=""
+                if [ -f "$dir/config.inc.php" ]; then
+                  app_key=$(sed -n 's/^app_key *= *//p' "$dir/config.inc.php" | tr -d '" ' | head -n 1)
+                fi
+                if [ -n "$app_key" ]; then
+                  echo "Reusing existing app key"
+                else
+                  echo "Generating app key"
+                  app_key="base64:$(openssl rand -base64 32)"
+                fi
+                sed -i '/^\[general\]$/,/^\[/ s|^app_key *=.*|app_key = "'"$app_key"'"|' config.inc.php
+                if ! grep -q '^app_key = "base64:' config.inc.php; then
+                  echo "Failed to set app_key in $tmp_dir/config.inc.php" >&2
+                  exit 1
                 fi
               fi
 
-              # Generate app key (instance-specific, after config and DB setup)
-            case "$base_branch" in
-                stable-3_5_0 | main | 3_5_0*)
-                    echo "Generating app key"
-                    php lib/pkp/tools/appKey.php generate
-                    ;;
-            esac
               # Now minimize downtime: delete old dir (if any) and move temp to live
               rm -rf "$dir"
               mv "$tmp_dir" "$dir"
