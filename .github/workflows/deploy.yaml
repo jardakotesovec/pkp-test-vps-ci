@@ -190,7 +190,10 @@ jobs:
 
             # Install dependencies (no config needed yet)
             COMPOSER_ALLOW_SUPERUSER=1 composer --working-dir=lib/pkp install
-            COMPOSER_ALLOW_SUPERUSER=1 composer --working-dir=plugins/generic/citationStyleLanguage install
+            # Not every app or branch has the plugin (OMP and OPS 3.3 do not)
+            if [ -f plugins/generic/citationStyleLanguage/composer.json ]; then
+              COMPOSER_ALLOW_SUPERUSER=1 composer --working-dir=plugins/generic/citationStyleLanguage install
+            fi
             if [ "$project" = "ojs" ] || [ "$project" = "omp" ]; then
               COMPOSER_ALLOW_SUPERUSER=1 composer --working-dir=plugins/paymethod/paypal install
             fi
